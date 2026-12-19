@@ -10,12 +10,24 @@ import html
 import os
 import re
 import sys
+import weakref
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, Qt, QTimer
-from PyQt6.QtGui import QFont, QIcon, QKeyEvent
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, Qt, QTimer
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QGuiApplication,
+    QHoverEvent,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+)
 from PyQt6.QtSvgWidgets import QSvgWidget
 from PyQt6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QCheckBox,
     QDialog,
@@ -26,7 +38,6 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
-    QMessageBox,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -257,6 +268,467 @@ def resolve_distro_icon_path(entry: BootEntry | None, is_firmware: bool = False)
     return DISTROS_DIR / "linux.svg"
 
 
+RESIZE_MARGIN = 6
+
+
+def _resize_edges_at(pos: QPoint, rect: QRect, margin: int = RESIZE_MARGIN) -> Qt.Edge:
+    if not rect.contains(pos):
+        return Qt.Edge(0)
+
+    edges = Qt.Edge(0)
+    x = pos.x()
+    y = pos.y()
+    if rect.left() <= x < rect.left() + margin:
+        edges |= Qt.Edge.LeftEdge
+    elif rect.right() - margin < x <= rect.right():
+        edges |= Qt.Edge.RightEdge
+
+    if rect.top() <= y < rect.top() + margin:
+        edges |= Qt.Edge.TopEdge
+    elif rect.bottom() - margin < y <= rect.bottom():
+        edges |= Qt.Edge.BottomEdge
+
+    return edges
+
+
+def _cursor_for_edges(edges: Qt.Edge) -> Qt.CursorShape | None:
+    top_left = Qt.Edge.TopEdge | Qt.Edge.LeftEdge
+    bottom_right = Qt.Edge.BottomEdge | Qt.Edge.RightEdge
+    top_right = Qt.Edge.TopEdge | Qt.Edge.RightEdge
+    bottom_left = Qt.Edge.BottomEdge | Qt.Edge.LeftEdge
+
+    if edges in (top_left, bottom_right):
+        return Qt.CursorShape.SizeFDiagCursor
+    if edges in (top_right, bottom_left):
+        return Qt.CursorShape.SizeBDiagCursor
+    if edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
+        return Qt.CursorShape.SizeHorCursor
+    if edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
+        return Qt.CursorShape.SizeVerCursor
+    return None
+
+
+class WindowControlButton(QPushButton):
+    def __init__(self, kind: str, parent: QWidget | None = None):
+        if kind not in ("minimize", "close"):
+            raise ValueError(f"Unsupported window control kind: {kind!r}")
+        super().__init__(parent)
+        self._kind = kind
+        self._hovered = False
+        label = "Minimize" if kind == "minimize" else "Close"
+        self.setObjectName(f"win{label}Btn")
+        self.setToolTip(label)
+        self.setAccessibleName(label)
+        self.setFixedSize(28, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setStyleSheet("background: transparent; border: none;")
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg_color: QColor | None = None
+        stroke_color = QColor("#8b949e")
+
+        if self._kind == "close":
+            if self.isDown():
+                bg_color = QColor("#b62324")
+                stroke_color = QColor("#ffffff")
+            elif self._hovered:
+                bg_color = QColor("#da3633")
+                stroke_color = QColor("#ffffff")
+        else:
+            if self.isDown():
+                bg_color = QColor("#161b22")
+                stroke_color = QColor("#f0f6fc")
+            elif self._hovered:
+                bg_color = QColor("#30363d")
+                stroke_color = QColor("#f0f6fc")
+
+        if bg_color is not None:
+            rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg_color)
+            painter.drawRoundedRect(rect, 6.0, 6.0)
+
+        pen = QPen(stroke_color, 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        if self._kind == "minimize":
+            painter.drawLine(QPoint(round(cx - 5), round(cy)), QPoint(round(cx + 5), round(cy)))
+        else:
+            offset = 4.5
+            painter.drawLine(
+                round(cx - offset),
+                round(cy - offset),
+                round(cx + offset),
+                round(cy + offset),
+            )
+            painter.drawLine(
+                round(cx - offset),
+                round(cy + offset),
+                round(cx + offset),
+                round(cy - offset),
+            )
+        painter.end()
+
+
+_FRAMELESS_EVENT_TYPES = (
+    QEvent.Type.Leave,
+    QEvent.Type.WindowDeactivate,
+    QEvent.Type.MouseButtonRelease,
+    QEvent.Type.MouseButtonDblClick,
+    QEvent.Type.HoverMove,
+    QEvent.Type.MouseMove,
+    QEvent.Type.MouseButtonPress,
+)
+
+
+class FramelessWindowController(QObject):
+    """Enables compositor-assisted dragging and edge resizing for frameless Qt 6 windows."""
+
+    def __init__(
+        self,
+        window: QWidget,
+        frame: QWidget,
+        drag_widget: QWidget,
+        extra_resize_widgets: tuple[QWidget, ...] = (),
+        resizable: bool = True,
+        resize_margin: int = RESIZE_MARGIN,
+    ):
+        super().__init__(window)
+        self._window_ref: weakref.ReferenceType[QWidget] = weakref.ref(window)
+        self._frame_ref: weakref.ReferenceType[QWidget] = weakref.ref(frame)
+        self._drag_ref: weakref.ReferenceType[QWidget] = weakref.ref(drag_widget)
+        self._resizable = resizable
+        self._resize_margin = resize_margin
+        self._cursor_overridden = False
+        self._drag_offset: QPoint | None = None
+        self._active = True
+
+        targets: list[QWidget] = [frame, drag_widget, *extra_resize_widgets]
+        seen: set[int] = set()
+        target_refs: list[weakref.ReferenceType[QWidget]] = []
+        for widget in targets:
+            wid = id(widget)
+            if wid in seen:
+                continue
+            seen.add(wid)
+            widget.setMouseTracking(True)
+            widget.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+            widget.installEventFilter(self)
+            target_refs.append(weakref.ref(widget))
+        self._target_refs = tuple(target_refs)
+
+        ctrl_ref = weakref.ref(self)
+
+        def _on_window_destroyed(*_args) -> None:
+            ctrl = ctrl_ref()
+            if ctrl is not None:
+                ctrl.detach()
+
+        window.destroyed.connect(_on_window_destroyed)
+
+    def detach(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        for target_ref in self._target_refs:
+            target = target_ref()
+            if target is not None:
+                try:
+                    target.removeEventFilter(self)
+                except RuntimeError:
+                    pass
+
+    @property
+    def _window(self) -> QWidget | None:
+        return self._window_ref()
+
+    @property
+    def _frame(self) -> QWidget | None:
+        return self._frame_ref()
+
+    @property
+    def _drag_widget(self) -> QWidget | None:
+        return self._drag_ref()
+
+    def _is_interactive_child(self, container: QWidget, pos: QPoint) -> bool:
+        child = container.childAt(pos)
+        while child is not None and child is not container:
+            if isinstance(child, (QAbstractButton, QMenu)):
+                return True
+            child = child.parentWidget()
+        return False
+
+    def _edges_for_widget_pos(self, widget: QWidget, pos: QPoint) -> Qt.Edge:
+        frame = self._frame
+        if not self._resizable or frame is None:
+            return Qt.Edge(0)
+        frame_pos = pos if widget is frame else widget.mapTo(frame, pos)
+        return _resize_edges_at(frame_pos, frame.rect(), self._resize_margin)
+
+    def _update_cursor(self, edges: Qt.Edge) -> None:
+        frame = self._frame
+        if frame is None:
+            return
+        shape = _cursor_for_edges(edges)
+        if shape is not None:
+            frame.setCursor(shape)
+            self._cursor_overridden = True
+        elif self._cursor_overridden:
+            frame.unsetCursor()
+            self._cursor_overridden = False
+
+    def _start_system_move(self, global_pos: QPoint) -> bool:
+        window = self._window
+        if window is None:
+            return False
+        handle = window.windowHandle()
+        if handle is not None and handle.startSystemMove():
+            self._drag_offset = None
+            return True
+        platform = (QGuiApplication.platformName() or "").lower()
+        if not platform.startswith("wayland"):
+            self._drag_offset = global_pos - window.frameGeometry().topLeft()
+            return True
+        return False
+
+    def eventFilter(self, obj: QObject | None, event: QEvent | None) -> bool:
+        if not self._active or obj is None or event is None:
+            return False
+
+        etype = event.type()
+        if etype not in _FRAMELESS_EVENT_TYPES or not isinstance(obj, QWidget):
+            return False
+
+        window = self._window
+        frame = self._frame
+        drag_widget = self._drag_widget
+        if window is None or frame is None or drag_widget is None:
+            return False
+
+        if etype in (QEvent.Type.Leave, QEvent.Type.WindowDeactivate):
+            if obj is frame and self._cursor_overridden:
+                frame.unsetCursor()
+                self._cursor_overridden = False
+            if etype == QEvent.Type.WindowDeactivate:
+                self._drag_offset = None
+            return False
+
+        if etype == QEvent.Type.MouseButtonRelease:
+            if self._drag_offset is not None:
+                self._drag_offset = None
+                return True
+            return False
+
+        if etype == QEvent.Type.MouseButtonDblClick and obj is drag_widget:
+            return isinstance(event, QMouseEvent) and not self._is_interactive_child(
+                drag_widget, event.position().toPoint()
+            )
+
+        if etype in (QEvent.Type.HoverMove, QEvent.Type.MouseMove):
+            if isinstance(event, QMouseEvent) and self._drag_offset is not None:
+                if event.buttons() & Qt.MouseButton.LeftButton:
+                    window.move(event.globalPosition().toPoint() - self._drag_offset)
+                    return True
+                self._drag_offset = None
+
+            if isinstance(event, (QHoverEvent, QMouseEvent)):
+                pos = event.position().toPoint()
+                if self._resizable:
+                    if obj is drag_widget and self._is_interactive_child(drag_widget, pos):
+                        self._update_cursor(Qt.Edge(0))
+                    else:
+                        edges = self._edges_for_widget_pos(obj, pos)
+                        self._update_cursor(edges)
+            return False
+
+        if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+
+            pos = event.position().toPoint()
+            if self._resizable:
+                is_drag_btn = obj is drag_widget and self._is_interactive_child(drag_widget, pos)
+                if not is_drag_btn:
+                    edges = self._edges_for_widget_pos(obj, pos)
+                    if edges:
+                        handle = window.windowHandle()
+                        return bool(handle is not None and handle.startSystemResize(edges))
+
+            if obj is drag_widget and not self._is_interactive_child(drag_widget, pos):
+                return self._start_system_move(event.globalPosition().toPoint())
+
+        return False
+
+
+def _create_frameless_dialog_chrome(
+    dialog: QDialog,
+    title_text: str,
+    subtitle_text: str | None = None,
+    *,
+    resizable: bool = False,
+    title_color: str = "#f0f6fc",
+) -> tuple[QFrame, QVBoxLayout, WindowControlButton, FramelessWindowController]:
+    """Sets up a frameless dialog frame with a draggable header bar and close button."""
+    dialog.setWindowFlags(dialog.windowFlags() | Qt.WindowType.FramelessWindowHint)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    outer_layout = QVBoxLayout(dialog)
+    outer_layout.setContentsMargins(0, 0, 0, 0)
+    outer_layout.setSpacing(0)
+
+    frame = QFrame(dialog)
+    frame.setObjectName("windowFrame")
+    outer_layout.addWidget(frame)
+
+    frame_layout = QVBoxLayout(frame)
+    frame_layout.setContentsMargins(0, 0, 0, 0)
+    frame_layout.setSpacing(0)
+
+    header_bar = QWidget(frame)
+    header_bar.setObjectName("headerBar")
+    header_layout = QHBoxLayout(header_bar)
+    header_layout.setContentsMargins(21, 14, 13, 8)
+    header_layout.setSpacing(10)
+
+    title_vbox = QVBoxLayout()
+    title_vbox.setSpacing(3)
+
+    title_lbl = QLabel(title_text, header_bar)
+    title_lbl.setObjectName("dialogTitle")
+    if title_color != "#f0f6fc":
+        title_lbl.setStyleSheet(f"color: {title_color};")
+    title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+    title_vbox.addWidget(title_lbl)
+
+    if subtitle_text:
+        subtitle_lbl = QLabel(subtitle_text, header_bar)
+        subtitle_lbl.setObjectName("dialogSubtitle")
+        subtitle_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        title_vbox.addWidget(subtitle_lbl)
+
+    header_layout.addLayout(title_vbox, stretch=1)
+
+    close_btn = WindowControlButton("close", header_bar)
+    close_btn.clicked.connect(dialog.reject)
+    header_layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignTop)
+
+    frame_layout.addWidget(header_bar)
+
+    body = QWidget(frame)
+    body.setObjectName("bodyContainer")
+    body_layout = QVBoxLayout(body)
+    body_layout.setContentsMargins(21, 4, 21, 17)
+    body_layout.setSpacing(12)
+    frame_layout.addWidget(body, stretch=1)
+
+    controller = FramelessWindowController(
+        window=dialog,
+        frame=frame,
+        drag_widget=header_bar,
+        extra_resize_widgets=(body,),
+        resizable=resizable,
+    )
+    return frame, body_layout, close_btn, controller
+
+
+class ErrorDialog(QDialog):
+    def __init__(self, title: str, message: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(400)
+        self.setStyleSheet("""
+            QDialog {
+                background: transparent;
+                border: none;
+                color: #c9d1d9;
+                font-family: system-ui, -apple-system, sans-serif;
+            }
+            QFrame#windowFrame {
+                background-color: #161b22;
+                border: 1px solid #30363d;
+                border-radius: 10px;
+            }
+            QWidget#headerBar, QWidget#bodyContainer {
+                background: transparent;
+                border: none;
+            }
+            QLabel {
+                background: transparent;
+                border: none;
+            }
+            QLabel#dialogTitle {
+                color: #f85149;
+                font-size: 14px;
+                font-weight: 700;
+            }
+            QLabel#errorMessage {
+                color: #c9d1d9;
+                font-size: 12px;
+            }
+            QPushButton#closeBtn {
+                background-color: #21262d;
+                color: #f0f6fc;
+                font-size: 12px;
+                font-weight: 600;
+                border-radius: 6px;
+                padding: 6px 18px;
+                border: 1px solid #30363d;
+            }
+            QPushButton#closeBtn:hover {
+                background-color: #30363d;
+                border: 1px solid #484f58;
+            }
+        """)
+
+        self.window_frame, layout, self.close_btn, self._frameless_ctrl = _create_frameless_dialog_chrome(
+            self,
+            title_text=title,
+            resizable=False,
+            title_color="#f85149",
+        )
+        layout.setSpacing(14)
+
+        msg_lbl = QLabel(message, self)
+        msg_lbl.setObjectName("errorMessage")
+        msg_lbl.setWordWrap(True)
+        msg_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(msg_lbl)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        ok_btn = QPushButton("OK", self)
+        ok_btn.setObjectName("closeBtn")
+        ok_btn.setDefault(True)
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok_btn.clicked.connect(self.accept)
+        footer.addWidget(ok_btn)
+        layout.addLayout(footer)
+
+    @classmethod
+    def show_error(cls, parent: QWidget | None, title: str, message: str) -> None:
+        dlg = cls(title, message, parent)
+        dlg.exec()
+
+
 class OSListRowWidget(QWidget):
     def __init__(
         self,
@@ -363,9 +835,23 @@ class CliHelpDialog(QDialog):
         self.setMinimumSize(500, 480)
         self.setStyleSheet("""
             QDialog {
-                background-color: #161b22;
+                background: transparent;
+                border: none;
                 color: #c9d1d9;
                 font-family: system-ui, -apple-system, sans-serif;
+            }
+            QFrame#windowFrame {
+                background-color: #161b22;
+                border: 1px solid #30363d;
+                border-radius: 10px;
+            }
+            QWidget#headerBar, QWidget#bodyContainer {
+                background: transparent;
+                border: none;
+            }
+            QLabel {
+                background: transparent;
+                border: none;
             }
             QLabel#dialogTitle {
                 color: #f0f6fc;
@@ -424,20 +910,12 @@ class CliHelpDialog(QDialog):
             }
         """)
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(22, 20, 22, 18)
-        main_layout.setSpacing(12)
-
-        # Header
-        header_layout = QVBoxLayout()
-        header_layout.setSpacing(3)
-        title = QLabel("CLI Commands Reference", self)
-        title.setObjectName("dialogTitle")
-        subtitle = QLabel("Run nboot in terminal to set one-time reboot targets", self)
-        subtitle.setObjectName("dialogSubtitle")
-        header_layout.addWidget(title)
-        header_layout.addWidget(subtitle)
-        main_layout.addLayout(header_layout)
+        self.window_frame, main_layout, self.close_btn, self._frameless_ctrl = _create_frameless_dialog_chrome(
+            self,
+            title_text="CLI Commands Reference",
+            subtitle_text="Run nboot in terminal to set one-time reboot targets",
+            resizable=True,
+        )
 
         de = detect_desktop_environment()
         if de == "gnome":
@@ -627,10 +1105,23 @@ class OneClickHelpDialog(QDialog):
         self.setMinimumSize(460, 220)
         self.setStyleSheet("""
             QDialog {
-                background-color: #161b22;
+                background: transparent;
+                border: none;
                 color: #f0f6fc;
+                font-family: system-ui, -apple-system, sans-serif;
+            }
+            QFrame#windowFrame {
+                background-color: #161b22;
                 border: 1px solid #30363d;
-                border-radius: 8px;
+                border-radius: 10px;
+            }
+            QWidget#headerBar, QWidget#bodyContainer {
+                background: transparent;
+                border: none;
+            }
+            QLabel {
+                background: transparent;
+                border: none;
             }
             QLabel#dialogTitle {
                 font-size: 14px;
@@ -657,13 +1148,12 @@ class OneClickHelpDialog(QDialog):
             }
         """)
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
+        self.window_frame, layout, self.close_btn, self._frameless_ctrl = _create_frameless_dialog_chrome(
+            self,
+            title_text="One-Click Reboot",
+            resizable=False,
+        )
         layout.setSpacing(14)
-
-        title = QLabel("One-Click Reboot", self)
-        title.setObjectName("dialogTitle")
-        layout.addWidget(title)
 
         body = QLabel(
             "<p style='margin: 0 0 10px 0;'>When <b>One-click reboot</b> is enabled, clicking any operating system in the list immediately reboots to the selected boot target without needing to click the Reboot button.</p>"
@@ -694,9 +1184,23 @@ class HiddenEntriesDialog(QDialog):
         self.setMinimumSize(420, 300)
         self.setStyleSheet("""
             QDialog {
-                background-color: #161b22;
+                background: transparent;
+                border: none;
                 color: #c9d1d9;
                 font-family: system-ui, -apple-system, sans-serif;
+            }
+            QFrame#windowFrame {
+                background-color: #161b22;
+                border: 1px solid #30363d;
+                border-radius: 10px;
+            }
+            QWidget#headerBar, QWidget#bodyContainer {
+                background: transparent;
+                border: none;
+            }
+            QLabel {
+                background: transparent;
+                border: none;
             }
             QLabel#dialogTitle {
                 color: #f0f6fc;
@@ -761,20 +1265,12 @@ class HiddenEntriesDialog(QDialog):
             }
         """)
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(22, 20, 22, 18)
-        main_layout.setSpacing(12)
-
-        # Header
-        header_layout = QVBoxLayout()
-        header_layout.setSpacing(3)
-        title = QLabel("Hidden Boot Entries", self)
-        title.setObjectName("dialogTitle")
-        subtitle = QLabel("Entries hidden from the main list. Click Restore to make them visible again.", self)
-        subtitle.setObjectName("dialogSubtitle")
-        header_layout.addWidget(title)
-        header_layout.addWidget(subtitle)
-        main_layout.addLayout(header_layout)
+        self.window_frame, main_layout, self.close_btn, self._frameless_ctrl = _create_frameless_dialog_chrome(
+            self,
+            title_text="Hidden Boot Entries",
+            subtitle_text="Entries hidden from the main list. Click Restore to make them visible again.",
+            resizable=True,
+        )
 
         # Scroll Area
         self.scroll_area = QScrollArea(self)
@@ -935,7 +1431,14 @@ class NextBootWindow(QWidget):
         self._resize_save_timer.setSingleShot(True)
         self._resize_save_timer.timeout.connect(self._save_window_geometry)
 
+        self.setObjectName("nextBootRoot")
         self.setWindowTitle("NextBoot")
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
         # Default size 580x585, restore saved geometry if configured
         init_w = int(self.config.get("window_width", 580))
@@ -1007,19 +1510,31 @@ class NextBootWindow(QWidget):
         super().keyPressEvent(event)
 
     def _build_ui(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(22, 18, 22, 20)
-        main_layout.setSpacing(14)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
 
-        # 1. Header Bar with Grey-Black Arrow Brand
-        header = QHBoxLayout()
+        self.window_frame = QFrame(self)
+        self.window_frame.setObjectName("windowFrame")
+        outer_layout.addWidget(self.window_frame)
+
+        frame_layout = QVBoxLayout(self.window_frame)
+        frame_layout.setContentsMargins(0, 0, 0, 0)
+        frame_layout.setSpacing(0)
+
+        # 1. Header Bar with Grey-Black Arrow Brand & Built-In Window Controls
+        self.header_bar = QWidget(self.window_frame)
+        self.header_bar.setObjectName("headerBar")
+        header = QHBoxLayout(self.header_bar)
+        header.setContentsMargins(21, 13, 13, 10)
         header.setSpacing(8)
 
         icon_path = ASSETS_DIR / "app_icon.svg"
         if icon_path.exists():
-            brand_icon = QSvgWidget(str(icon_path), self)
+            brand_icon = QSvgWidget(str(icon_path), self.header_bar)
             brand_icon.setFixedSize(36, 36)
             brand_icon.setStyleSheet("background: transparent;")
+            brand_icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             header.addWidget(brand_icon)
 
         title_vbox = QVBoxLayout()
@@ -1028,33 +1543,67 @@ class NextBootWindow(QWidget):
         app_title = QLabel(
             f"<span style='font-size: 16px; font-weight: bold; color: #f0f6fc;'>NextBoot</span> "
             f"<span style='font-size: 11px; font-weight: 600; color: #7d8590;'>{__version__}</span>",
-            self,
+            self.header_bar,
         )
         app_title.setTextFormat(Qt.TextFormat.RichText)
         app_title.setObjectName("appTitle")
+        app_title.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         title_vbox.addWidget(app_title)
 
-        app_desc = QLabel("OS Reboot Utility", self)
+        app_desc = QLabel("OS Reboot Utility", self.header_bar)
         app_desc.setObjectName("appSubtitle")
+        app_desc.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         title_vbox.addWidget(app_desc)
         header.addLayout(title_vbox, stretch=1)
 
-        self.help_btn = QPushButton("?", self)
+        self.help_btn = QPushButton("?", self.header_bar)
         self.help_btn.setObjectName("helpBtn")
         self.help_btn.setFixedSize(28, 28)
         self.help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.help_btn.setToolTip("CLI Commands Reference")
         self.help_btn.clicked.connect(self._show_cli_help)
-        header.addWidget(self.help_btn)
+        header.addWidget(self.help_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        self.refresh_btn = QPushButton("Refresh", self)
+        self.refresh_btn = QPushButton("Refresh", self.header_bar)
         self.refresh_btn.setObjectName("subtleBtn")
         self.refresh_btn.setFixedHeight(28)
         self.refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.refresh_btn.clicked.connect(self._refresh)
-        header.addWidget(self.refresh_btn)
+        header.addWidget(self.refresh_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        main_layout.addLayout(header)
+        header.addSpacing(4)
+        header_divider = QFrame(self.header_bar)
+        header_divider.setObjectName("headerDivider")
+        header_divider.setFixedSize(1, 16)
+        header.addWidget(header_divider, alignment=Qt.AlignmentFlag.AlignVCenter)
+        header.addSpacing(2)
+
+        self.minimize_btn = WindowControlButton("minimize", self.header_bar)
+        self.minimize_btn.clicked.connect(self.showMinimized)
+        header.addWidget(self.minimize_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        header.addSpacing(-6)
+
+        self.close_btn = WindowControlButton("close", self.header_bar)
+        self.close_btn.clicked.connect(self.close)
+        header.addWidget(self.close_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        frame_layout.addWidget(self.header_bar)
+
+        body = QWidget(self.window_frame)
+        body.setObjectName("bodyContainer")
+        main_layout = QVBoxLayout(body)
+        main_layout.setContentsMargins(21, 4, 21, 19)
+        main_layout.setSpacing(14)
+        frame_layout.addWidget(body, stretch=1)
+
+        self._frameless_ctrl = FramelessWindowController(
+            window=self,
+            frame=self.window_frame,
+            drag_widget=self.header_bar,
+            extra_resize_widgets=(body,),
+            resizable=True,
+        )
 
         # Notice banner if Windows is missing or for actions
         self.banner = QLabel(self)
@@ -1261,17 +1810,17 @@ class NextBootWindow(QWidget):
             if is_firmware:
                 success, msg = execute_reboot(firmware_setup=True, dry_run=False)
                 if not success:
-                    QMessageBox.critical(self, "Reboot Error", msg)
+                    ErrorDialog.show_error(self, "Reboot Error", msg)
             elif entry is not None:
                 success, msg = set_bootnext(entry.entry_id, dry_run=False)
                 if not success:
-                    QMessageBox.critical(self, "BootNext Error", msg)
+                    ErrorDialog.show_error(self, "BootNext Error", msg)
                     return
                 success, msg = execute_reboot(firmware_setup=False, dry_run=False)
                 if not success:
                     cleared, clear_msg = clear_bootnext(dry_run=False)
                     rollback_note = f"\n\n{clear_msg}" if cleared else f"\n\nWarning: BootNext may remain set ({clear_msg})."
-                    QMessageBox.critical(self, "Reboot Error", f"{msg}{rollback_note}")
+                    ErrorDialog.show_error(self, "Reboot Error", f"{msg}{rollback_note}")
         finally:
             self._reboot_in_progress = False
 
@@ -1432,13 +1981,37 @@ class NextBootWindow(QWidget):
 
     def _apply_global_theme(self):
         self.setStyleSheet("""
+            QWidget#nextBootRoot {
+                background: transparent;
+                border: none;
+            }
             QWidget {
-                background-color: #0d1117;
                 color: #c9d1d9;
                 font-family: system-ui, -apple-system, sans-serif;
             }
+            QFrame#windowFrame {
+                background-color: #0d1117;
+                border: 1px solid #30363d;
+                border-radius: 10px;
+            }
+            QToolTip {
+                background-color: #21262d;
+                color: #f0f6fc;
+                border: 1px solid #484f58;
+                border-radius: 4px;
+                padding: 3px 6px;
+            }
+            QWidget#headerBar, QWidget#bodyContainer {
+                background: transparent;
+                border: none;
+            }
+            QFrame#headerDivider {
+                background-color: #30363d;
+                border: none;
+            }
             QLabel {
                 background: transparent;
+                border: none;
             }
             QLabel#appTitle {
                 color: #f0f6fc;

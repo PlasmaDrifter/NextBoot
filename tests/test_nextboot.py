@@ -304,6 +304,152 @@ def test_gui_icon_resolution_and_widgets(isolated_env: Path, monkeypatch: pytest
     win.close()
 
 
+def test_frameless_windows_controls_and_hit_testing(isolated_env: Path, monkeypatch: pytest.MonkeyPatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtWidgets import QApplication, QDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    rect = QRect(0, 0, 500, 400)
+    assert nextboot_gui._resize_edges_at(QPoint(2, 2), rect) == (Qt.Edge.TopEdge | Qt.Edge.LeftEdge)
+    assert nextboot_gui._resize_edges_at(QPoint(498, 2), rect) == (Qt.Edge.TopEdge | Qt.Edge.RightEdge)
+    assert nextboot_gui._resize_edges_at(QPoint(2, 398), rect) == (Qt.Edge.BottomEdge | Qt.Edge.LeftEdge)
+    assert nextboot_gui._resize_edges_at(QPoint(498, 398), rect) == (Qt.Edge.BottomEdge | Qt.Edge.RightEdge)
+    assert nextboot_gui._resize_edges_at(QPoint(2, 200), rect) == Qt.Edge.LeftEdge
+    assert nextboot_gui._resize_edges_at(QPoint(498, 200), rect) == Qt.Edge.RightEdge
+    assert nextboot_gui._resize_edges_at(QPoint(250, 2), rect) == Qt.Edge.TopEdge
+    assert nextboot_gui._resize_edges_at(QPoint(250, 398), rect) == Qt.Edge.BottomEdge
+    assert nextboot_gui._resize_edges_at(QPoint(250, 200), rect) == Qt.Edge(0)
+    assert nextboot_gui._resize_edges_at(QPoint(-1, 20), rect) == Qt.Edge(0)
+
+    assert nextboot_gui._cursor_for_edges(Qt.Edge.TopEdge | Qt.Edge.LeftEdge) == Qt.CursorShape.SizeFDiagCursor
+    assert nextboot_gui._cursor_for_edges(Qt.Edge.TopEdge | Qt.Edge.RightEdge) == Qt.CursorShape.SizeBDiagCursor
+    assert nextboot_gui._cursor_for_edges(Qt.Edge.LeftEdge) == Qt.CursorShape.SizeHorCursor
+    assert nextboot_gui._cursor_for_edges(Qt.Edge.BottomEdge) == Qt.CursorShape.SizeVerCursor
+    assert nextboot_gui._cursor_for_edges(Qt.Edge(0)) is None
+
+    minimized_calls: list[bool] = []
+    monkeypatch.setattr(nextboot_gui.NextBootWindow, "showMinimized", lambda self: minimized_calls.append(True))
+
+    win = nextboot_gui.NextBootWindow()
+    flags = win.windowFlags()
+    assert bool(flags & Qt.WindowType.FramelessWindowHint)
+    assert bool(flags & Qt.WindowType.WindowMinimizeButtonHint)
+    assert win.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert isinstance(win.minimize_btn, nextboot_gui.WindowControlButton)
+    assert isinstance(win.close_btn, nextboot_gui.WindowControlButton)
+    assert win.minimize_btn.toolTip() == "Minimize"
+    assert win.close_btn.toolTip() == "Close"
+    assert win.minimize_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert win.close_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+    win.minimize_btn.click()
+    assert minimized_calls == [True]
+
+    # Verify drag / resize controller delegates to windowHandle()
+    win.show()
+    app.processEvents()
+
+    move_calls: list[bool] = []
+    resize_calls: list[Qt.Edge] = []
+
+    class FakeHandle:
+        def startSystemMove(self) -> bool:
+            move_calls.append(True)
+            return True
+
+        def startSystemResize(self, edges: Qt.Edge) -> bool:
+            resize_calls.append(edges)
+            return True
+
+    monkeypatch.setattr(win, "windowHandle", lambda: FakeHandle())
+
+    # Empty header drag area triggers startSystemMove
+    drag_ev = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(120, 20),
+        QPointF(120, 20),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    assert win._frameless_ctrl.eventFilter(win.header_bar, drag_ev) is True
+    assert move_calls == [True]
+
+    # Pressing on a header button does not trigger drag
+    btn_center = QPointF(win.close_btn.geometry().center())
+    btn_ev = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        btn_center,
+        btn_center,
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    assert win._frameless_ctrl.eventFilter(win.header_bar, btn_ev) is False
+    assert move_calls == [True]
+
+    # Top-left corner triggers startSystemResize
+    corner_ev = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(2, 2),
+        QPointF(2, 2),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    assert win._frameless_ctrl.eventFilter(win.header_bar, corner_ev) is True
+    assert resize_calls == [Qt.Edge.TopEdge | Qt.Edge.LeftEdge]
+
+    # Double-click on empty header is swallowed
+    dbl_ev = QMouseEvent(
+        QEvent.Type.MouseButtonDblClick,
+        QPointF(120, 20),
+        QPointF(120, 20),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    assert win._frameless_ctrl.eventFilter(win.header_bar, dbl_ev) is True
+
+    # Secondary dialogs are frameless with working header close buttons
+    for dlg in (
+        nextboot_gui.CliHelpDialog(win.mgr, win),
+        nextboot_gui.OneClickHelpDialog(win),
+        nextboot_gui.HiddenEntriesDialog(win.mgr, win),
+        nextboot_gui.ErrorDialog("Reboot Error", "Mock error message", win),
+    ):
+        assert bool(dlg.windowFlags() & Qt.WindowType.FramelessWindowHint)
+        assert dlg.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        assert isinstance(dlg.close_btn, nextboot_gui.WindowControlButton)
+        assert dlg.close_btn.toolTip() == "Close"
+        dlg.close_btn.click()
+        assert dlg.result() == QDialog.DialogCode.Rejected
+
+    # Error path invokes ErrorDialog.show_error instead of QMessageBox
+    shown_errors: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        nextboot_gui.ErrorDialog,
+        "show_error",
+        classmethod(lambda cls, parent, title, message: shown_errors.append((title, message))),
+    )
+    monkeypatch.setattr(nextboot_gui, "execute_reboot", lambda firmware_setup=False, dry_run=False: (False, "denied"))
+    win._execute_reboot_for_data({"is_firmware": True, "entry": None})
+    assert shown_errors == [("Reboot Error", "denied")]
+
+    # Built-in close button closes window and saves geometry
+    win.resize(640, 520)
+    app.processEvents()
+    win.close_btn.click()
+    assert not win.isVisible()
+    saved = nextboot_core.load_config()
+    assert saved["window_width"] == 640
+    assert saved["window_height"] == 520
+
+
 def test_shell_scripts_syntax():
     for script in ("install.sh", "uninstall.sh", "nextboot-helper.sh", "completions/nboot.bash"):
         res = subprocess.run(["bash", "-n", str(ROOT_DIR / script)], capture_output=True, text=True, check=False)

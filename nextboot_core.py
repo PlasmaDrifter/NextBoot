@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-__version__ = "v0.7.7"
+__version__ = "v0.7.8"
 
 KNOWN_SUBDISTROS = {
     "cachy": ("CachyOS", "Based on Arch Linux", ["cachyos", "cachy", "arch"]),
